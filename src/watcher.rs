@@ -1,5 +1,8 @@
-use alloc::{string::{FromUtf8Error, String}, vec::Vec};
-use asr::{future::IntoOption, settings::Value, watcher::Pair, Address, Error, Process};
+use alloc::{
+    string::{FromUtf8Error, String},
+    vec::Vec,
+};
+use asr::Process;
 use bytemuck::Pod;
 
 pub struct Watcher<T> {
@@ -24,16 +27,8 @@ impl<T: Pod + PartialEq + PartialOrd> Watcher<T> {
             .unwrap_or(self.current);
     }
 
-    pub fn changed(&self) -> bool {
-        self.current != self.old
-    }
-
     pub fn decreased(&self) -> bool {
         self.current < self.old
-    }
-
-    pub fn increased(&self) -> bool {
-        self.current > self.old
     }
 
     pub fn changed_from_to(&self, from: T, to: T) -> bool {
@@ -61,11 +56,11 @@ impl StringWatcher {
         self.current = process
             .read_pointer_path::<u64>(module, asr::PointerSize::Bit64, &self.path)
             .and_then(|ptr| {
-                let mut buf= [0; 255];
+                let mut buf = [0; 255];
                 process.read_into_buf(ptr, &mut buf).map(|_| buf)
             })
             .map_err(|_| ())
-            .and_then(|bytes| bytes_to_string(&bytes).map_err(|_|()))
+            .and_then(|bytes| bytes_to_string(&bytes).map_err(|_| ()))
             .unwrap_or(self.current.clone());
     }
 
@@ -75,7 +70,8 @@ impl StringWatcher {
 }
 
 fn bytes_to_string(utf8_src: &[u8]) -> Result<String, FromUtf8Error> {
-    let nul_range_end = utf8_src.iter()
+    let nul_range_end = utf8_src
+        .iter()
         .position(|&c| c == b'\0')
         .unwrap_or(utf8_src.len());
     String::from_utf8(utf8_src[0..nul_range_end].to_vec())
