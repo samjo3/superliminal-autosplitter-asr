@@ -11,6 +11,7 @@ checksum = "96d30a06541fbafbc7f82ed10c06164cfbd2c401138f6addd8404629c4b16711"
 [[package]]
 name = "asr"
 version = "0.1.0"
+source = "git+https://github.com/LiveSplit/asr#06f244ead9d700618b5bd22b0ddb334c0c791b57"
 dependencies = [
  "arrayvec",
  "asr-derive",
@@ -22,6 +23,7 @@ dependencies = [
 [[package]]
 name = "asr-derive"
 version = "0.1.0"
+source = "git+https://github.com/LiveSplit/asr#06f244ead9d700618b5bd22b0ddb334c0c791b57"
 dependencies = [
  "heck",
  "proc-macro2",
