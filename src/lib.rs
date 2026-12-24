@@ -22,6 +22,7 @@ use asr::{
     timer::{self},
     watcher::Watcher,
 };
+use bytemuck::{Pod, Zeroable};
 
 use crate::util::SceneObjectsIterator;
 
@@ -56,7 +57,7 @@ async fn main() {
                     if state.should_start(&settings) {
                         timer::start();
                     }
-                    if state.should_split() {
+                    if state.should_split(&settings, &process) {
                         timer::split();
                     }
                     if state.is_loading() {
@@ -68,6 +69,17 @@ async fn main() {
                     if let Some(scene) = state.scene.pair {
                         timer::set_variable("scene", &format!("{:?}", *scene));
                         timer::set_variable("level index", &format!("{:?}", scene.level_index()));
+                    }
+
+                    if let Some(save) = state.cs_manager.pair.map(|p| p.save_game_state) {
+                        timer::set_variable(
+                            "level_name",
+                            &save.level_name(&process).unwrap_or_default(),
+                        );
+                        timer::set_variable(
+                            "checkpoint_name",
+                            &save.checkpoint_name(&process).unwrap_or_default(),
+                        );
                     }
 
                     next_tick().await;
@@ -88,7 +100,7 @@ struct SaveAndCheckpointManager {
     #[rename = "freezeSpeedRunTimer"]
     is_timer_frozen: bool,
     #[rename = "lastSaveGameState"]
-    save_game_state_ptr: Address64,
+    save_game_state: SaveGameState,
 }
 
 impl SaveAndCheckpointManager {
@@ -101,72 +113,68 @@ impl SaveAndCheckpointManager {
         })
         .await
     }
-
-    fn save_game_state(
-        &self,
-        process: &Process,
-        klass: &SaveGameStateBinding,
-    ) -> Option<SaveGameState> {
-        klass.read(process, self.save_game_state_ptr.into()).ok()
-    }
 }
 
-#[derive(Debug, Class, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
 struct SaveGameState {
-    #[rename = "LevelName"]
-    level_name_bytes: [u8; 64],
+    level_name_ptr: Address64,
+    checkpoint_name_ptr: Address64,
 }
 
 impl SaveGameState {
-    fn level_name(&self) -> String {
-        read_mono_string(&self.level_name_bytes)
+    fn level_name(&self, process: &Process) -> Option<String> {
+        read_mono_string(process, self.level_name_ptr.into())
+    }
+
+    fn checkpoint_name(&self, process: &Process) -> Option<String> {
+        read_mono_string(process, self.checkpoint_name_ptr.into())
     }
 }
 
-fn read_mono_string(bytes: &[u8]) -> String {
+fn read_mono_string(process: &Process, address: Address) -> Option<String> {
+    let mut bytes = [0; 64];
+    let _ = process.read_into_buf(address + 0x10, &mut bytes);
     let len = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    if len > 1024 || len == 0 {
+        return None;
+    }
     let len = (len.max(0) as usize).min((bytes.len() - 4) / 2);
 
     let units = bytes[4..4 + len * 2]
         .chunks_exact(2)
         .map(|c| u16::from_le_bytes([c[0], c[1]]));
 
-    char::decode_utf16(units)
-        .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
-        .collect()
+    Some(
+        char::decode_utf16(units)
+            .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect(),
+    )
 }
 
 struct Watchers {
     cs_manager: Watcher<SaveAndCheckpointManager>,
-    save_game: Watcher<SaveGameState>,
     scene: Watcher<SuperliminalScene>,
 
     cs_manager_instance: Option<Address>,
     cs_manager_class: Option<SaveAndCheckpointManagerBinding>,
-    save_game_class: Option<SaveGameStateBinding>,
 }
 
 impl Watchers {
     fn new() -> Self {
         Self {
             cs_manager: Watcher::new(),
-            save_game: Watcher::new(),
             scene: Watcher::new(),
             cs_manager_instance: None,
             cs_manager_class: None,
-            save_game_class: None,
         }
     }
 
     async fn init(&mut self, process: &Process, scene_manager: &SceneManager) {
         let module = Module::wait_attach_auto_detect(&process).await;
         let image = module.wait_get_default_image(&process).await;
-        let firstpass = module
-            .wait_get_image(&process, "Assembly-CSharp-firstpass")
-            .await;
         self.cs_manager_class =
             Some(SaveAndCheckpointManager::bind(process, &module, &image).await);
-        self.save_game_class = Some(SaveGameState::bind(process, &module, &firstpass).await);
         self.cs_manager_instance =
             Some(SaveAndCheckpointManager::wait_get_static_instance(process, scene_manager).await)
     }
@@ -179,20 +187,9 @@ impl Watchers {
             .cs_manager_class
             .as_ref()
             .expect("must call init before update");
-        let save_game_class = self
-            .save_game_class
-            .as_ref()
-            .expect("must call init before update");
 
         if let Some(cs_manager) = cs_manager_class.read(process, cs_manager_instance).ok() {
             self.cs_manager.update(Some(cs_manager));
-        }
-        if let Some(save_game) = self.cs_manager.pair.as_deref().and_then(|csm| {
-            save_game_class
-                .read(process, csm.save_game_state_ptr.into())
-                .ok()
-        }) {
-            self.save_game.update(Some(save_game));
         }
         if let Some(scene_name) = scene_manager
             .get_current_scene(process)
@@ -221,14 +218,6 @@ impl Watchers {
         };
 
         // IL mode: start on entering level (except induction)
-        let is_il = settings.mode == Mode::IndividualLevel;
-        let li_gt_0 = self
-            .scene
-            .pair
-            .is_some_and(|scene| scene.check(|scene| scene.level_index().is_some_and(|i| i > 0)));
-        if self.scene.pair.is_some_and(|p| p.changed()) {
-            print_message(&format!("{}, {}", is_il, li_gt_0));
-        }
         if settings.mode == Mode::IndividualLevel
             && self.scene.pair.is_some_and(|scene| {
                 scene.check(|scene| scene.level_index().is_some_and(|i| i > 0))
@@ -239,11 +228,21 @@ impl Watchers {
         return false;
     }
 
-    fn should_split(&self) -> bool {
-        if let Some(cs_manager) = self.cs_manager.pair
-            && let Some(scene_name) = &self.scene.pair
-        {
-            if **scene_name != SuperliminalScene::MainMenu
+    fn should_split(&self, settings: &Settings, process: &Process) -> bool {
+        if let Some(cs_manager) = self.cs_manager.pair {
+            // Split on checkpoint changed (if enabled)
+            if settings.checkpoint_splits {
+                let cp = cs_manager.map(|csm| csm.save_game_state.checkpoint_name(process));
+                if cp.changed() && cp.is_some() {
+                    print_message(&format!("cp split: {:?}", *cp));
+                    return true;
+                }
+            }
+            // Split on level transition
+            if self
+                .scene
+                .pair
+                .is_some_and(|s| *s != SuperliminalScene::MainMenu)
                 && cs_manager
                     .map(|m| m.is_counting_time_this_scene)
                     .changed_to(&false)
@@ -251,6 +250,7 @@ impl Watchers {
                 return true;
             }
 
+            // Split on timer frozen (retrospect alarm clock clicked)
             if cs_manager.map(|m| m.is_timer_frozen).changed_to(&true) {
                 return true;
             }
@@ -330,6 +330,9 @@ impl SuperliminalScene {
 struct Settings {
     /// Mode
     mode: Mode,
+
+    /// Split on Checkpoints
+    checkpoint_splits: bool,
 }
 
 #[derive(Gui, PartialEq, Eq)]
