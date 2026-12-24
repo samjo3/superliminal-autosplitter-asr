@@ -8,7 +8,7 @@ static ALLOC: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;
 
 use core::fmt::Debug;
 
-use alloc::string::{String, ToString};
+use alloc::{format, string::String};
 use asr::{
     Address, Address64, Process,
     future::{next_tick, retry},
@@ -56,6 +56,10 @@ async fn main() {
                         timer::pause_game_time();
                     } else {
                         timer::resume_game_time();
+                    }
+
+                    if let Some(scene) = state.scene.pair {
+                        timer::set_variable("scene", &format!("{:?}", *scene));
                     }
 
                     next_tick().await;
@@ -127,7 +131,7 @@ fn read_mono_string(bytes: &[u8]) -> String {
 struct Watchers {
     cs_manager: Watcher<SaveAndCheckpointManager>,
     save_game: Watcher<SaveGameState>,
-    scene_name: Watcher<String>,
+    scene: Watcher<SuperliminalScene>,
 
     cs_manager_instance: Option<Address>,
     cs_manager_class: Option<SaveAndCheckpointManagerBinding>,
@@ -139,7 +143,7 @@ impl Watchers {
         Self {
             cs_manager: Watcher::new(),
             save_game: Watcher::new(),
-            scene_name: Watcher::new(),
+            scene: Watcher::new(),
             cs_manager_instance: None,
             cs_manager_class: None,
             save_game_class: None,
@@ -187,7 +191,8 @@ impl Watchers {
             .and_then(|s| s.name(process, scene_manager))
             .ok()
         {
-            self.scene_name.update(Some(scene_name));
+            self.scene
+                .update(Some(SuperliminalScene::from_string(scene_name)));
         }
     }
 
@@ -211,9 +216,9 @@ impl Watchers {
 
     fn should_split(&self) -> bool {
         if let Some(cs_manager) = self.cs_manager.pair
-            && let Some(scene_name) = &self.scene_name.pair
+            && let Some(scene_name) = &self.scene.pair
         {
-            if **scene_name != SceneName::MAIN_MENU
+            if **scene_name != SuperliminalScene::MainMenu
                 && cs_manager
                     .map(|m| m.is_counting_time_this_scene)
                     .changed_to(&false)
@@ -230,8 +235,8 @@ impl Watchers {
 
     fn should_reset(&self) -> bool {
         // Reset on return to menu
-        if let Some(scene_name) = &self.scene_name.pair
-            && scene_name.changed_to(&SceneName::MAIN_MENU.to_string())
+        if let Some(scene_name) = &self.scene.pair
+            && scene_name.changed_to(&SuperliminalScene::MainMenu)
         {
             return true;
         }
@@ -256,14 +261,35 @@ impl Watchers {
     }
 
     fn is_loading(&self) -> bool {
-        self.scene_name
+        self.scene
             .pair
             .as_ref()
-            .is_some_and(|s| s.starts_with("LoadScene"))
+            .is_some_and(|s| **s == SuperliminalScene::Loading)
     }
 }
 
-struct SceneName;
-impl SceneName {
-    const MAIN_MENU: &'static str = "StartScreen_Live";
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum SuperliminalScene {
+    MainMenu,
+    Loading,
+    Level(u8),
+    Unknown,
+}
+impl SuperliminalScene {
+    fn from_string(value: String) -> Self {
+        match value.as_str() {
+            "StartScreen_Live" => Self::MainMenu,
+            "TestChamber_Live" => Self::Level(0),
+            "Optical_Live" => Self::Level(1),
+            "Cubism_Live" => Self::Level(2),
+            "Horror_Live" => Self::Level(3),
+            "Clone_Live" => Self::Level(4),
+            "Portal_Live" => Self::Level(5),
+            "Chase_Live" => Self::Level(6),
+            "Astral_Live" => Self::Level(7),
+            "EndingMontage_Live" => Self::Level(8),
+            _ if value.starts_with("LoadScene") => Self::Loading,
+            _ => Self::Unknown,
+        }
+    }
 }
