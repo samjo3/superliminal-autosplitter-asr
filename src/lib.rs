@@ -16,6 +16,8 @@ use asr::{
         mono::{Class, Module},
         scene_manager::SceneManager,
     },
+    print_message,
+    settings::Gui,
     time::Duration,
     timer::{self},
     watcher::Watcher,
@@ -29,6 +31,7 @@ asr::async_main!(stable);
 asr::panic_handler!();
 
 async fn main() {
+    let mut settings = Settings::register();
     loop {
         let process = Process::wait_attach(PROCESS_NAME).await;
 
@@ -40,13 +43,17 @@ async fn main() {
                 state.init(&process, &scene_manager).await;
 
                 loop {
+                    settings.update();
                     state.update(&process, &scene_manager);
 
-                    timer::set_game_time(state.game_time());
+                    if let Some(igt) = state.game_time(&settings) {
+                        timer::set_game_time(igt);
+                    }
+
                     if state.should_reset() {
                         timer::reset();
                     }
-                    if state.should_start() {
+                    if state.should_start(&settings) {
                         timer::start();
                     }
                     if state.should_split() {
@@ -60,6 +67,7 @@ async fn main() {
 
                     if let Some(scene) = state.scene.pair {
                         timer::set_variable("scene", &format!("{:?}", *scene));
+                        timer::set_variable("level index", &format!("{:?}", scene.level_index()));
                     }
 
                     next_tick().await;
@@ -196,7 +204,7 @@ impl Watchers {
         }
     }
 
-    fn should_start(&self) -> bool {
+    fn should_start(&self, settings: &Settings) -> bool {
         if let Some(cs_manager) = self.cs_manager.pair {
             // Start on timer starting
             if cs_manager
@@ -211,6 +219,23 @@ impl Watchers {
                 return true;
             }
         };
+
+        // IL mode: start on entering level (except induction)
+        let is_il = settings.mode == Mode::IndividualLevel;
+        let li_gt_0 = self
+            .scene
+            .pair
+            .is_some_and(|scene| scene.check(|scene| scene.level_index().is_some_and(|i| i > 0)));
+        if self.scene.pair.is_some_and(|p| p.changed()) {
+            print_message(&format!("{}, {}", is_il, li_gt_0));
+        }
+        if settings.mode == Mode::IndividualLevel
+            && self.scene.pair.is_some_and(|scene| {
+                scene.check(|scene| scene.level_index().is_some_and(|i| i > 0))
+            })
+        {
+            return true;
+        }
         return false;
     }
 
@@ -251,13 +276,13 @@ impl Watchers {
         return false;
     }
 
-    fn game_time(&self) -> Duration {
-        Duration::seconds_f64(
-            self.cs_manager
-                .pair
-                .map(|m| m.elapsed_time)
-                .unwrap_or_default(),
-        )
+    fn game_time(&self, settings: &Settings) -> Option<Duration> {
+        if settings.mode == Mode::IndividualLevel {
+            return None;
+        }
+        self.cs_manager
+            .pair
+            .map(|m| Duration::seconds_f64(m.elapsed_time))
     }
 
     fn is_loading(&self) -> bool {
@@ -292,4 +317,26 @@ impl SuperliminalScene {
             _ => Self::Unknown,
         }
     }
+
+    pub fn level_index(&self) -> Option<u8> {
+        match self {
+            Self::Level(i) => Some(*i),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Gui)]
+struct Settings {
+    /// Mode
+    mode: Mode,
+}
+
+#[derive(Gui, PartialEq, Eq)]
+enum Mode {
+    /// Full Game
+    #[default]
+    FullGame,
+    /// Individual Level
+    IndividualLevel,
 }
